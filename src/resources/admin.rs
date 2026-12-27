@@ -327,7 +327,10 @@ impl Webhooks<'_> {
 
     /// Send a test event to a webhook (`POST /webhook/test`).
     pub fn test(&self, body: &WebhookTestRequest) -> Request<WebhookTestResponse> {
-        self.client.request(Method::POST, "webhook/test").body(body)
+        self.client
+            .request(Method::POST, "webhook/test")
+            .makes_no_record()
+            .body(body)
     }
 }
 
@@ -417,6 +420,7 @@ impl ObservabilityDestinations<'_> {
     ) -> Request<ObservabilityDestinationTestResponse> {
         self.client
             .request(Method::POST, format!("{}/{}/test", Self::PATH, seg(id)))
+            .makes_no_record()
             .body(body)
     }
 }

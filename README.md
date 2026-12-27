@@ -143,13 +143,15 @@ let zoho_accounts = client
 All methods return `Result<T, truto::Error>`:
 
 ```rust,no_run
-use truto::{Error, ErrorBody};
+use truto::{models::TenantCreateRequest, Error, ErrorBody};
 
 # async fn run(client: truto::Client) {
-match client.tenants().get("acme").await {
+let tenant = TenantCreateRequest { id: "acme".into(), ..Default::default() };
+match client.tenants().create(&tenant).await {
     Ok(tenant) => println!("{tenant:?}"),
-    Err(e) if e.is_not_found() => println!("no such tenant"),
     Err(e) if e.is_unauthorized() => println!("bad token"),
+    // A write that may have gone through. Look the record up before you send it again.
+    Err(Error::UnclearWrite { cause, .. }) => println!("may exist already: {cause}"),
     Err(Error::Api(api)) => {
         // status, status_text, parsed body (JSON or text), response headers
         println!("{} {}: {:?}", api.status, api.status_text, api.body);
@@ -162,13 +164,41 @@ match client.tenants().get("acme").await {
 # }
 ```
 
+`status()`, `api_error()`, `body()`, `is_not_found()` and the other methods of
+`Error` also work on an `UnclearWrite`: they look at its cause.
+
 ## Retries and timeouts
 
-Requests are retried on 408, 409, 425, 429, 502, 503 and 504, and on
-connection errors (never on timeouts), up to `max_retries` times. A 429 waits
-for the `Retry-After` header (in seconds, default 10s); other statuses back off
-exponentially with full jitter (500ms base, 10s cap). Dropping the future
-cancels any wait.
+| Answer | Reads | Writes |
+|---|---|---|
+| 409, 425, 429 | Retried | Retried |
+| 408, 502, 503, 504, a broken connection | Retried | Sent once |
+| No connection was made (refused, name not found, a failed TLS handshake) | Retried | Retried |
+| Timeout | Not retried | Not retried |
+
+Reads are `GET` requests, the `list`, `get` and `download` custom methods of the
+Unified and Proxy APIs, and `initialize` and `tools/list` on an MCP server.
+Every other call is a write.
+
+A write is sent once after an unclear answer, because a second send could make
+the record twice. It then fails with `Error::UnclearWrite`, whose text says that
+the record may already exist. A write that gets any other 5xx, times out, or
+gets a success response that can't be read fails with it too.
+
+- `.safe_to_retry(true)` retries a write like a read. Use it for a call that may
+  run twice, such as a Custom API `POST` that only searches.
+  `.safe_to_retry(false)` treats a read like a write.
+- An `Idempotency-Key` header does not make the SDK send a write again. Truto
+  keeps the first response under the key for 24 hours, errors included, so use
+  a new key after any error.
+- A 429 or 425 can come for a later request of a call that makes several, after
+  an earlier one already wrote. Use `.no_retry()` for a write that must never go
+  out twice.
+
+There are up to `max_retries` retries. A 429 waits for the `Retry-After` header
+(in seconds, default 10s), and a 425 waits for it when it is there. Everything
+else backs off exponentially with full jitter (500ms base, 10s cap). Dropping
+the future cancels any wait.
 
 Every request can override these:
 
@@ -181,7 +211,7 @@ let ia = client
     .get("ia")
     .timeout(Duration::from_secs(5))
     .max_retries(5)
-    .retry_status_codes([500])
+    .retry_status_codes([500]) // a 5xx is added for reads only
     .header("x-request-tag", "nightly-sync")
     .on_retry(|count, status| eprintln!("retry {count} ({status:?})"))
     .on_rate_limited(|after, count| eprintln!("429: waiting {after}s (retry {count})"))

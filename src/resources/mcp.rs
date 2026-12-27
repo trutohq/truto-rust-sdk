@@ -18,7 +18,8 @@ impl<'a> Mcp<'a> {
         Self { client }
     }
 
-    /// Send any JSON-RPC payload, unchanged.
+    /// Send any JSON-RPC payload, unchanged. It counts as a write, whatever the
+    /// payload's method: call `.safe_to_retry(true)` for one that only reads.
     pub fn call(&self, token: &str, payload: impl Serialize) -> Request<Record> {
         self.client
             .request(Method::POST, format!("mcp/{}", seg(token)))
@@ -43,6 +44,7 @@ impl<'a> Mcp<'a> {
                 },
             }),
         )
+        .reads_only(true)
     }
 
     /// List the server's tools (`tools/list`).
@@ -51,6 +53,7 @@ impl<'a> Mcp<'a> {
             token,
             json!({ "jsonrpc": "2.0", "method": "tools/list", "id": 1 }),
         )
+        .reads_only(true)
     }
 
     /// Call a tool (`tools/call`).

@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::client::{content_type, Call, Client, RequestOptions};
 use crate::error::Error;
 use crate::query::Query;
+use crate::retry::CallTraits;
 use crate::Record;
 
 /// Adds the per-request settings shared by [`Request`], [`crate::Pager`] and
@@ -56,9 +57,30 @@ macro_rules! request_settings {
             self
         }
 
-        /// Also retry on these statuses.
+        /// Also retry on these statuses. A 5xx added here is retried for reads
+        /// only: after a 5xx a write may have gone through.
         pub fn retry_status_codes(mut self, codes: impl IntoIterator<Item = u16>) -> Self {
             self.opts.retry_status_codes.extend(codes);
+            self
+        }
+
+        /// Say whether a second send of this call does no harm.
+        ///
+        /// By default a read is retried after an unclear answer (a 408, 502, 503
+        /// or 504, or a broken connection) and a write is not, because it could
+        /// make the record twice.
+        ///
+        /// - `true` retries a write like a read. Use it for a write that only
+        ///   reads, such as a search sent as a POST, or one that gives the same
+        ///   result when it runs twice. The call then counts as a read, so its
+        ///   error is not an [`Error::UnclearWrite`](crate::Error::UnclearWrite),
+        ///   with two exceptions: the call sent an `Idempotency-Key` that Truto
+        ///   reads, or the response itself says that the write is unclear.
+        /// - `false` treats a read like a write.
+        ///
+        /// A timeout is never retried, and `no_retry()` wins over `true`.
+        pub fn safe_to_retry(mut self, safe: bool) -> Self {
+            self.opts.safe_to_retry = Some(safe);
             self
         }
 
@@ -96,6 +118,7 @@ pub struct Request<T = Record> {
     query: Query,
     body: Option<Value>,
     opts: RequestOptions,
+    traits: CallTraits,
     error: Option<Error>,
     _marker: PhantomData<fn() -> T>,
 }
@@ -121,6 +144,7 @@ impl<T> Request<T> {
             query: Query::new(),
             body: None,
             opts: RequestOptions::default(),
+            traits: CallTraits::default(),
             error: None,
             _marker: PhantomData,
         }
@@ -152,6 +176,7 @@ impl<T> Request<T> {
             query: self.query,
             body: self.body,
             opts: self.opts,
+            traits: self.traits,
             error: self.error,
             _marker: PhantomData,
         }
@@ -161,11 +186,24 @@ impl<T> Request<T> {
         &mut self.query
     }
 
+    /// Mark a POST that only reads (when `read` holds).
+    pub(crate) fn reads_only(mut self, read: bool) -> Self {
+        self.traits.read = read;
+        self
+    }
+
+    /// Mark a call that makes no record.
+    pub(crate) fn makes_no_record(mut self) -> Self {
+        self.traits.no_record = true;
+        self
+    }
+
     async fn execute(self) -> Result<crate::client::Response, Error> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        let call = Call::new(self.method, self.path, &self.query, self.body);
+        let mut call = Call::new(self.method, self.path, &self.query, self.body);
+        call.traits = self.traits;
         self.client.execute(&call, &self.opts).await
     }
 
@@ -184,7 +222,8 @@ impl<T> Request<T> {
 impl<T: DeserializeOwned> Request<T> {
     /// Send the request and decode the response. Same as `.await`.
     pub async fn send(self) -> Result<T, Error> {
-        self.execute().await?.decode()
+        let resp = self.execute().await?;
+        resp.decode().map_err(|e| resp.warning.on(e))
     }
 }
 
@@ -220,6 +259,10 @@ impl RawResponse {
     }
 
     /// Decode the body as JSON.
+    ///
+    /// The write itself succeeded when you have a `RawResponse`. So a decoding
+    /// error here is a plain [`Error::Decode`], also for a write: don't send the
+    /// write again because of it.
     pub fn json<U: DeserializeOwned>(&self) -> Result<U, Error> {
         serde_json::from_slice(&self.body).map_err(|e| Error::decode(e.to_string(), Some(e)))
     }

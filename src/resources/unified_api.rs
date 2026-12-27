@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use super::seg;
 use crate::models::{UnifiedApiMetaResponse, UnifiedMetaGetResponse};
+use crate::retry::is_read_method;
 use crate::{Client, Pager, Record, Request};
 
 /// The Unified API (`/unified/{model}/{resource}`).
@@ -96,7 +97,8 @@ impl<'a> UnifiedApi<'a> {
     }
 
     /// Call a custom method (`POST /unified/{model}/{resource}/{method}`).
-    /// Add a body with `.body(..)` if the method takes one.
+    /// Add a body with `.body(..)` if the method takes one. `list`, `get` and
+    /// `download` count as reads for retries, every other method as a write.
     pub fn custom_method(
         &self,
         model: &str,
@@ -106,6 +108,7 @@ impl<'a> UnifiedApi<'a> {
     ) -> Request<Record> {
         let path = format!("{}/{}", Self::path(model, resource), seg(method));
         self.req(Method::POST, path, integrated_account_id)
+            .reads_only(is_read_method(method))
     }
 
     /// An integration's mapping metadata for one unified method
