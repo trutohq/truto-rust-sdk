@@ -3,6 +3,12 @@
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+const UNCLEAR_WRITE: &str = "This write may have gone through, so the record may already \
+     exist. Check before you send it again.";
+const UNCLEAR_WRITE_WITH_KEY: &str = "This write may have gone through, so the record may \
+     already exist. Check before you send it again. Then use a new Idempotency-Key: the old \
+     one can return this error again for 24 hours.";
+
 /// The body of an error response: parsed JSON when the server sent JSON,
 /// otherwise the text as received.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,49 +80,82 @@ pub enum Error {
     /// The request could not be built (invalid body, query or configuration).
     #[error("invalid truto request: {0}")]
     InvalidRequest(String),
+
+    /// A write failed and nobody knows whether it went through: a 408, any
+    /// 5xx, a timeout, a broken connection, or a success response that can't
+    /// be read. The record may exist, so check before you send the write again.
+    ///
+    /// Reads get this error only when the response itself says that a write is
+    /// unclear (`truto_write_result: "unclear"` in its body).
+    #[error("{cause}. {}", if *.with_idempotency_key { UNCLEAR_WRITE_WITH_KEY } else { UNCLEAR_WRITE })]
+    #[non_exhaustive]
+    UnclearWrite {
+        /// The error of the last attempt.
+        #[source]
+        cause: Box<Error>,
+        /// The call sent an `Idempotency-Key` that Truto reads. Truto can
+        /// return the stored error under that key for 24 hours, so use a new
+        /// key for the next send.
+        with_idempotency_key: bool,
+    },
 }
 
+// The methods look through an `UnclearWrite` to its cause.
 impl Error {
-    /// The HTTP status of an [`Error::Api`] error (`408` for [`Error::Timeout`]).
-    pub fn status(&self) -> Option<u16> {
+    /// The error without the warning about an unclear write.
+    fn cause(&self) -> &Error {
         match self {
+            Error::UnclearWrite { cause, .. } => cause,
+            other => other,
+        }
+    }
+
+    /// `true` when the call was a write that may have gone through: the record
+    /// may exist, so check before you send it again.
+    pub fn is_unclear_write(&self) -> bool {
+        matches!(self, Error::UnclearWrite { .. })
+    }
+
+    /// The HTTP status of the API's error response (`408` for a timeout).
+    pub fn status(&self) -> Option<u16> {
+        match self.cause() {
             Error::Api(e) => Some(e.status),
             Error::Timeout => Some(408),
             _ => None,
         }
     }
 
-    /// The API error details, if this is an [`Error::Api`].
+    /// The API error details, if the API answered with an error.
     pub fn api_error(&self) -> Option<&ApiError> {
-        match self {
+        match self.cause() {
             Error::Api(e) => Some(e),
             _ => None,
         }
     }
 
-    /// The parsed error body, if this is an [`Error::Api`].
+    /// The parsed error body, if the API answered with an error.
     pub fn body(&self) -> Option<&ErrorBody> {
         self.api_error().map(|e| &e.body)
     }
 
     /// `true` for a 404 response.
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Error::Api(e) if e.status == 404)
+        self.api_error().is_some_and(|e| e.status == 404)
     }
 
     /// `true` for a 429 response.
     pub fn is_rate_limited(&self) -> bool {
-        matches!(self, Error::Api(e) if e.status == 429)
+        self.api_error().is_some_and(|e| e.status == 429)
     }
 
     /// `true` for a 401 response.
     pub fn is_unauthorized(&self) -> bool {
-        matches!(self, Error::Api(e) if e.status == 401)
+        self.api_error().is_some_and(|e| e.status == 401)
     }
 
     /// `true` when the request timed out.
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Error::Timeout)
+        matches!(self.cause(), Error::Timeout)
     }
 
     pub(crate) fn decode(message: impl Into<String>, source: Option<serde_json::Error>) -> Self {

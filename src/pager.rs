@@ -130,7 +130,10 @@ impl<T: DeserializeOwned> Pager<T> {
 
         let call = Call::new(Method::GET, self.path.clone(), &query, None);
         let page = match self.client.execute(&call, &self.opts).await {
-            Ok(resp) => resp.decode::<Value>().and_then(parse_page::<T>),
+            Ok(resp) => resp
+                .decode::<Value>()
+                .and_then(parse_page::<T>)
+                .map_err(|e| resp.warning.on(e)),
             Err(e) => Err(e),
         };
         let page = match page {

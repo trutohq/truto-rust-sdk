@@ -26,6 +26,8 @@ async fn main() {
                 println!("{body:#}");
             }
         }
+        // Only for a call that writes: the record may exist.
+        Err(e) if e.is_unclear_write() => println!("check before you send it again: {e}"),
         Err(Error::Timeout) => println!("timed out"),
         Err(other) => println!("other error: {other}"),
     }

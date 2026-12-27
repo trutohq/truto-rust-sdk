@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{ApiError, Error, ErrorBody};
 use crate::query::{self, Query};
+use crate::retry::{self, CallRules, CallTraits, Failure, Warning};
 
 /// Default API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.truto.one";
@@ -23,7 +24,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 /// Default wait after a 429 without a usable `Retry-After` header.
 pub const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(10);
-/// Statuses that are always retried (unless retries are disabled).
+/// Statuses that are retried by default. A read is retried after all of them.
+/// A write is retried after 409, 425 and 429 only: after a 408, 502, 503 or
+/// 504 it may have gone through (see [`Error::UnclearWrite`]).
 pub const RETRY_STATUS_CODES: [u16; 7] = [408, 409, 425, 429, 502, 503, 504];
 
 const SDK_USER_AGENT: &str = concat!("truto-rust-sdk/", env!("CARGO_PKG_VERSION"));
@@ -31,7 +34,8 @@ const BACKOFF_BASE: Duration = Duration::from_millis(500);
 const BACKOFF_CAP: Duration = Duration::from_secs(10);
 
 /// Called before each retry with `(retry_count, status)`. `retry_count` starts
-/// at 1; `status` is `None` when the retry follows a connection error.
+/// at 1; `status` is `None` when no whole answer came back (no connection was
+/// made, or a read's connection broke).
 pub type RetryHook = Arc<dyn Fn(u32, Option<u16>) + Send + Sync>;
 /// Called on a 429 before waiting, with `(retry_after_seconds, retry_count)`.
 /// `retry_count` is the number of retries made so far.
@@ -50,8 +54,12 @@ pub struct RequestOptions {
     pub max_retries: Option<u32>,
     /// Disable retries entirely.
     pub no_retry: bool,
-    /// Statuses to retry in addition to [`RETRY_STATUS_CODES`].
+    /// Statuses to retry in addition to [`RETRY_STATUS_CODES`]. A 5xx added
+    /// here is retried for reads only.
     pub retry_status_codes: Vec<u16>,
+    /// Whether a second send of the call does no harm (decided from the call
+    /// when `None`). See [`Request::safe_to_retry`](crate::Request::safe_to_retry).
+    pub safe_to_retry: Option<bool>,
     /// Retry hook (overrides the client's).
     pub on_retry: Option<RetryHook>,
     /// Rate-limit hook (overrides the client's).
@@ -73,6 +81,7 @@ impl fmt::Debug for RequestOptions {
             .field("max_retries", &self.max_retries)
             .field("no_retry", &self.no_retry)
             .field("retry_status_codes", &self.retry_status_codes)
+            .field("safe_to_retry", &self.safe_to_retry)
             .field("on_retry", &self.on_retry.is_some())
             .field("on_rate_limited", &self.on_rate_limited.is_some())
             .finish()
@@ -188,19 +197,17 @@ impl Client {
         }
 
         let timeout = opts.timeout.unwrap_or(inner.timeout);
-        let max_retries = if opts.no_retry {
-            0
-        } else {
-            opts.max_retries.unwrap_or(inner.max_retries)
-        };
+        let max_retries = opts.max_retries.unwrap_or(inner.max_retries);
         let on_retry = opts.on_retry.as_ref().or(inner.on_retry.as_ref());
         let on_rate_limited = opts
             .on_rate_limited
             .as_ref()
             .or(inner.on_rate_limited.as_ref());
-        let retryable =
-            |s: u16| RETRY_STATUS_CODES.contains(&s) || opts.retry_status_codes.contains(&s);
+        let rules = CallRules::new(&call.method, &call.path, &headers, call.traits, opts);
 
+        // Kept across attempts: a clear answer to a later attempt says nothing
+        // about an earlier one.
+        let mut may_have_written = false;
         let mut retry_count: u32 = 0;
         loop {
             let mut req = inner
@@ -212,57 +219,94 @@ impl Client {
             }
 
             let attempt = async {
-                let resp = req.send().await?;
+                let mut resp = req.send().await?;
                 let status = resp.status();
-                let headers = resp.headers().clone();
-                let body = resp.bytes().await?.to_vec();
-                Ok::<_, reqwest::Error>(Response {
-                    status,
-                    headers,
-                    body,
-                })
+                let headers = std::mem::take(resp.headers_mut());
+                let body = match resp.bytes().await {
+                    Ok(body) => body.to_vec(),
+                    // The status of an error answer says enough without its body.
+                    Err(e) if !status.is_success() && !e.is_timeout() => Vec::new(),
+                    Err(e) => return Err(e),
+                };
+                Ok::<_, reqwest::Error>((status, headers, body))
             };
 
-            let resp = match tokio::time::timeout(timeout, attempt).await {
-                Err(_) => return Err(Error::Timeout),
-                Ok(Err(e)) if e.is_timeout() => return Err(Error::Timeout),
+            let (outcome, redirected) =
+                retry::noting_redirects(tokio::time::timeout(timeout, attempt)).await;
+
+            let mut retry_wait = None;
+            let (failure, error) = match outcome {
+                Ok(Ok((status, headers, body))) => {
+                    let mut resp = Response {
+                        status,
+                        headers,
+                        body,
+                        warning: Warning::None,
+                    };
+                    if status.is_success() {
+                        // If the answer can't be decoded, nobody knows what it said.
+                        let undecodable = Failure {
+                            last: true,
+                            ..Failure::default()
+                        };
+                        may_have_written |= rules.may_have_written(undecodable);
+                        resp.warning = rules.warning(may_have_written);
+                        return Ok(resp);
+                    }
+                    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::TOO_EARLY {
+                        retry_wait = retry_after(&resp.headers);
+                    }
+                    let failure = Failure {
+                        status: Some(status.as_u16()),
+                        marked: retry::is_marked(&resp.body),
+                        ..Failure::default()
+                    };
+                    (failure, api_error(resp))
+                }
                 Ok(Err(e)) => {
-                    if e.is_connect() && retry_count < max_retries {
-                        tokio::time::sleep(backoff(retry_count)).await;
-                        retry_count += 1;
-                        if let Some(hook) = on_retry {
-                            hook(retry_count, None);
-                        }
-                        continue;
-                    }
-                    return Err(Error::Transport(e));
+                    // After a redirect the first server has the request, whatever
+                    // the last hop says.
+                    let never_sent = (e.is_connect() || e.is_builder()) && !redirected;
+                    let failure = Failure {
+                        never_sent,
+                        last: e.is_timeout() || e.is_builder(),
+                        ..Failure::default()
+                    };
+                    let error = if e.is_timeout() {
+                        Error::Timeout
+                    } else {
+                        Error::Transport(e)
+                    };
+                    (failure, error)
                 }
-                Ok(Ok(resp)) => resp,
+                Err(_) => {
+                    let failure = Failure {
+                        last: true,
+                        ..Failure::default()
+                    };
+                    (failure, Error::Timeout)
+                }
             };
 
-            if resp.status.is_success() {
-                return Ok(resp);
+            may_have_written |= rules.may_have_written(failure);
+            if retry_count >= max_retries || !rules.repeats(failure) {
+                return Err(rules.warning(may_have_written).on(error));
             }
 
-            let status = resp.status.as_u16();
-            if retryable(status) && retry_count < max_retries {
-                if status == 429 {
-                    let wait = retry_after(&resp.headers).unwrap_or(inner.default_retry_after);
-                    if let Some(hook) = on_rate_limited {
-                        hook(wait.as_secs(), retry_count);
-                    }
-                    tokio::time::sleep(wait).await;
-                } else {
-                    tokio::time::sleep(backoff(retry_count)).await;
+            let wait = if failure.status == Some(429) {
+                let wait = retry_wait.unwrap_or(inner.default_retry_after);
+                if let Some(hook) = on_rate_limited {
+                    hook(wait.as_secs(), retry_count);
                 }
-                retry_count += 1;
-                if let Some(hook) = on_retry {
-                    hook(retry_count, Some(status));
-                }
-                continue;
+                wait
+            } else {
+                retry_wait.unwrap_or_else(|| backoff(retry_count))
+            };
+            tokio::time::sleep(wait).await;
+            retry_count += 1;
+            if let Some(hook) = on_retry {
+                hook(retry_count, failure.status);
             }
-
-            return Err(api_error(resp));
         }
     }
 }
@@ -323,6 +367,11 @@ impl ClientBuilder {
     }
 
     /// Use your own `reqwest::Client` (proxies, custom TLS, ...).
+    ///
+    /// The SDK can't see what this client does by itself. If it follows a
+    /// redirect and then can't connect to the new address, the SDK takes the
+    /// call as never sent and may send a write again. Turn redirects off to
+    /// rule that out.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
@@ -349,6 +398,9 @@ impl ClientBuilder {
         let http = match self.http {
             Some(http) => http,
             None => reqwest::Client::builder()
+                .redirect(retry::redirect_policy())
+                // Only `execute` decides what goes out again.
+                .retry(reqwest::retry::never())
                 .build()
                 .map_err(Error::Transport)?,
         };
@@ -379,6 +431,7 @@ pub(crate) struct Call {
     pub path: String,
     pub query: Map<String, Value>,
     pub body: Option<Value>,
+    pub traits: CallTraits,
 }
 
 impl Call {
@@ -388,6 +441,7 @@ impl Call {
             path,
             query: query.as_map().clone(),
             body,
+            traits: CallTraits::default(),
         }
     }
 }
@@ -397,6 +451,8 @@ pub(crate) struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    /// What an error says when this answer can't be decoded.
+    pub warning: Warning,
 }
 
 impl Response {
