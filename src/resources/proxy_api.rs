@@ -4,6 +4,7 @@ use reqwest::Method;
 use serde::Serialize;
 
 use super::seg;
+use crate::retry::is_read_method;
 use crate::{Client, Pager, Record, Request};
 
 /// The Proxy API (`/proxy/{resource}`).
@@ -73,7 +74,8 @@ impl<'a> ProxyApi<'a> {
     }
 
     /// Call a custom method (`POST /proxy/{resource}/{method}`). Add a body
-    /// with `.body(..)` if the method takes one.
+    /// with `.body(..)` if the method takes one. `list`, `get` and `download`
+    /// count as reads for retries, every other method as a write.
     pub fn custom_method(
         &self,
         resource: &str,
@@ -82,5 +84,6 @@ impl<'a> ProxyApi<'a> {
     ) -> Request<Record> {
         let path = format!("proxy/{}/{}", seg(resource), seg(method));
         self.req(Method::POST, path, integrated_account_id)
+            .reads_only(is_read_method(method))
     }
 }
