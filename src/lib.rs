@@ -33,6 +33,7 @@ mod error;
 mod pager;
 mod query;
 mod request;
+mod retry;
 
 pub mod models;
 pub mod resources;
